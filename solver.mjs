@@ -7,7 +7,16 @@
 // typed arrays; the search is IDA* and is budgeted purely by node counts (never the clock), so
 // runs are deterministic. On top of the plain two-phase search, solveBest() re-solves the cube
 // from several whole-cube rotation views and from the inverse cube, keeping any strictly shorter
-// verified solution.
+// verified solution; while the incumbent is still long it also tries short bound-ordered
+// solves (children smallest pruning-bound first) from the identity view, and finally
+// shortens any window of the solution that admits a shorter equivalent word. The driver
+// in main.ts then spends deep rotated ordered passes (deepenRotated) on the longest
+// solutions of the set (3M nodes per view for the longest, 2M for the second, 1.6M for
+// the next few still at 18+ moves), where probes showed the deeper budgets cross the
+// threshold at which long incumbents improve. Each deep solve picks its phase-1 ordering
+// key from the target's start bounds (twist bound alone when it exceeds the flip bound,
+// else the max of the two), which a per-solve win map showed keeps every max-key win and
+// adds the twist-key-only ones at the same node budget.
 
 import { Cube, FACES, CORNER_FACELET, EDGE_FACELET, CORNER_POS, EDGE_POS, FACE_NORMAL } from './cube.mjs';
 
@@ -322,6 +331,31 @@ export function solve(cube, opts = {}) {
   const maxLength = opts.maxLength ?? 22;
   const nodeBudget = opts.nodes ?? 60000000;
   const firstOnly = opts.first === true;
+  // Ordered mode (opts.ordered): children are tried smallest pruning-bound first (ties keep
+  // move order) and children already over the remaining depth are dropped at the parent, so
+  // the fixed node budget is spent on promising branches. Node counting is unchanged (one
+  // per visited node at entry); ordering costs extra table lookups per expanded node, so it
+  // is used only for short extra passes in solveBest, never for the main multi-view search.
+  // The phase-1 sort key is the max of the two pruning bounds by default; with
+  // opts.orderKey 'twist' children are sorted by the twist bound alone (the parent drop
+  // still uses the max, so no hopeless child is kept). Measured deep wins split cleanly
+  // by which bound dominates the target: twist-key-only wins appeared only where the
+  // twist bound exceeds the flip bound, max-key-only wins only where it does not, so
+  // deepenRotated picks the key per target from its start bounds (see there).
+  const ordered = opts.ordered === true;
+  const twistKey = opts.orderKey === 'twist';
+  const ord1M = [];
+  const ord1L = [];
+  const ord2M = [];
+  const ord2L = [];
+  if (ordered) {
+    for (let d = 0; d < 32; d++) {
+      ord1M.push(new Int32Array(18));
+      ord1L.push(new Int32Array(18));
+      ord2M.push(new Int32Array(10));
+      ord2L.push(new Int32Array(10));
+    }
+  }
   if (cube.isSolved()) return { moves: [], nodes: 0 };
 
   let nodes = 0;
@@ -354,6 +388,48 @@ export function solve(cube, opts = {}) {
     return false;
   }
 
+  function dfs2Ord(urf, urdf, s2, par, depthLeft, lastFace, path) {
+    if (urf === 0 && urdf === 0 && s2 === 0 && par === 0) return true;
+    if (depthLeft === 0) return false;
+    nodes++;
+    if (nodes > nodeBudget) { aborted = true; return false; }
+    const lb = Math.max(
+      pruneCorner[(s2 * 20160 + urf) * 2 + par],
+      pruneEdge[(s2 * 20160 + urdf) * 2 + par],
+    );
+    if (lb > depthLeft) return false;
+    const ms = ord2M[depthLeft];
+    const ls = ord2L[depthLeft];
+    let cnt = 0;
+    for (const m of PHASE2_MOVES) {
+      const face = (m / 3) | 0;
+      if (face === lastFace || face === lastFace - 3) continue;
+      const nurf = urfMove[urf * 18 + m];
+      const nurdf = urdfMove[urdf * 18 + m];
+      const ns2 = slice2Move[s2 * 18 + m];
+      const npar = par ^ parityMove[m];
+      const lbc = Math.max(
+        pruneCorner[(ns2 * 20160 + nurf) * 2 + npar],
+        pruneEdge[(ns2 * 20160 + nurdf) * 2 + npar],
+      );
+      if (lbc > depthLeft - 1) continue;
+      let j = cnt;
+      while (j > 0 && ls[j - 1] > lbc) { ls[j] = ls[j - 1]; ms[j] = ms[j - 1]; j--; }
+      ls[j] = lbc;
+      ms[j] = m;
+      cnt++;
+    }
+    for (let i = 0; i < cnt; i++) {
+      const m = ms[i];
+      const face = (m / 3) | 0;
+      path.push(m);
+      if (dfs2Ord(urfMove[urf * 18 + m], urdfMove[urdf * 18 + m], slice2Move[s2 * 18 + m], par ^ parityMove[m], depthLeft - 1, face, path)) return true;
+      path.pop();
+      if (aborted) return false;
+    }
+    return false;
+  }
+
   function phase2(state, maxDepth2, lastFace) {
     const urf = urfToDlfOf(state.cp);
     const urdf = urdfOf(state.ep);
@@ -363,7 +439,10 @@ export function solve(cube, opts = {}) {
     // incumbent, and the outer loop keeps tightening bestLen, so re-searching shallow depths
     // for the shortest phase 2 of this one path is not worth its nodes.
     const path = [];
-    if (dfs2(urf, urdf, s2, par, maxDepth2, lastFace, path)) return path.slice();
+    const ok = ordered
+      ? dfs2Ord(urf, urdf, s2, par, maxDepth2, lastFace, path)
+      : dfs2(urf, urdf, s2, par, maxDepth2, lastFace, path);
+    if (ok) return path.slice();
     return null;
   }
 
@@ -400,9 +479,63 @@ export function solve(cube, opts = {}) {
     }
   }
 
+  function dfs1Ord(twist, flip, slice, depthLeft, lastFace, path1) {
+    nodes++;
+    if (nodes > nodeBudget) { aborted = true; return; }
+    if (depthLeft === 0) {
+      if (twist === 0 && flip === 0 && slice === SLICE_GOAL) {
+        const maxD2 = bestLen - 1 - path1.length;
+        if (maxD2 < 0) return;
+        const state = cube.clone().apply(path1);
+        const sol2 = phase2(state, maxD2, lastFace);
+        if (sol2 !== null) {
+          const total = path1.concat(sol2);
+          if (total.length < bestLen) {
+            best = total;
+            bestLen = total.length;
+          }
+        }
+      }
+      return;
+    }
+    if (twist === 0 && flip === 0 && slice === SLICE_GOAL) return; // reached G1 early; a smaller phase-1 depth covers it
+    const lb = Math.max(pruneTwist[slice * 2187 + twist], pruneFlip[slice * 2048 + flip]);
+    if (lb > depthLeft) return;
+    const ms = ord1M[depthLeft];
+    const ls = ord1L[depthLeft];
+    let cnt = 0;
+    for (let m = 0; m < 18; m++) {
+      const face = (m / 3) | 0;
+      if (face === lastFace || face === lastFace - 3) continue;
+      const nt = twistMove[twist * 18 + m];
+      const nf = flipMove[flip * 18 + m];
+      const ns = sliceMove[slice * 18 + m];
+      const lbT = pruneTwist[ns * 2187 + nt];
+      const lbF = pruneFlip[ns * 2048 + nf];
+      const lbM = lbT > lbF ? lbT : lbF;
+      if (lbM > depthLeft - 1) continue;
+      const lbc = twistKey ? lbT : lbM;
+      let j = cnt;
+      while (j > 0 && ls[j - 1] > lbc) { ls[j] = ls[j - 1]; ms[j] = ms[j - 1]; j--; }
+      ls[j] = lbc;
+      ms[j] = m;
+      cnt++;
+    }
+    for (let i = 0; i < cnt; i++) {
+      const m = ms[i];
+      const face = (m / 3) | 0;
+      path1.push(m);
+      dfs1Ord(twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], depthLeft - 1, face, path1);
+      path1.pop();
+      if (aborted) return;
+      if (firstOnly && best !== null) return;
+    }
+  }
+
   const lb1 = Math.max(pruneTwist[startSlice * 2187 + startTwist], pruneFlip[startSlice * 2048 + startFlip]);
   for (let d1 = lb1; d1 <= maxLength && d1 < bestLen; d1++) {
-    dfs1(startTwist, startFlip, startSlice, d1, -1, []);
+    if (ordered) dfs1Ord(startTwist, startFlip, startSlice, d1, -1, []);
+    else dfs1(startTwist, startFlip, startSlice, d1, -1, []);
     if (aborted) break;
     if (firstOnly && best !== null) break;
   }
@@ -496,38 +629,189 @@ function mapMovesBack(moves, view) {
   return moves.map((m) => view.invFace[(m / 3) | 0] * 3 + (m % 3));
 }
 
+// ---------------------------------------------------------------- window shortening
+
+// Post-processing: a window of w consecutive moves has the same group effect as any shorter
+// word for the same permutation. For each window, build the cube that window alone produces
+// from solved, ask the two-phase search for a strictly shorter solution to that cube, and
+// invert it back to a shorter word with the identical effect. Windows are tried largest
+// first; every replacement is verified against the original cube before it is accepted.
+// Budgets are fixed node counts, so the pass is deterministic. Each window search runs at
+// 150k nodes: measured over the practice set plus four simulated 10-cube sets (50 cubes),
+// 150k kept every solveBest and final length of the earlier 200k budget (window searches
+// complete well under budget on nearly every window, so the extra nodes only ever bought
+// exhaustive no-find proofs) while spending less solveBest time; 100k lost a real window
+// find (one simulated cube's solveBest length regressed 19 to 20), so the threshold sits
+// between 100k and 150k.
+function shortenWindows(cube, moves) {
+  let cur = moves.slice();
+  for (let w = 11; w >= 6; w--) {
+    let i = 0;
+    while (i + w <= cur.length) {
+      const win = cur.slice(i, i + w);
+      const target = new Cube().apply(win);
+      if (target.isSolved()) {
+        cur = cur.slice(0, i).concat(cur.slice(i + w));
+        continue;
+      }
+      const res = solve(target, { maxLength: w - 1, first: true, nodes: 150000 });
+      if (res.moves !== null && res.moves.length < w) {
+        const shorter = invertMoves(res.moves);
+        if (new Cube().apply(shorter).toFacelets() === target.toFacelets()) {
+          const cand = cur.slice(0, i).concat(shorter, cur.slice(i + w));
+          if (cube.clone().apply(cand).isSolved()) {
+            cur = cand;
+            continue;
+          }
+        }
+      }
+      i++;
+    }
+  }
+  return cur;
+}
+
 // ---------------------------------------------------------------- multi-view driver
 
 export function solveBest(cube) {
   initTables();
-  // Incumbent: an improving search (not first-solution) so the multi-view passes start from a
-  // decent length. Node budgets are the only budget — never the clock — for determinism.
-  const first = solve(cube, { maxLength: 22, nodes: 4000000 });
+  // Incumbent: a first-solution search, so the multi-view passes start from a valid length
+  // without spending the full budget improving it — measured on the practice set and a
+  // 20-cube random sample, an improving incumbent changed no final length (the views and
+  // ordered extras below do that work) but cost ~5% more time. Node budgets are the only
+  // budget — never the clock — for determinism.
+  const first = solve(cube, { maxLength: 22, first: true, nodes: 4000000 });
   let best = first.moves;
   if (best === null) {
     const retry = solve(cube, { maxLength: 24, first: true, nodes: 40000000 });
     best = retry.moves;
     if (best === null) return null;
   }
-  for (let pass = 0; pass < 2; pass++) {
-    let improved = false;
-    for (const view of VIEWS) {
-      for (const useInverse of [false, true]) {
-        if (best.length <= 1) break;
-        const base = useInverse ? inverseCube(cube) : cube;
-        const target = rotateCube(base, view);
-        if (target === null) continue;
-        const res = solve(target, { maxLength: best.length - 1, nodes: 3000000 });
-        if (res.moves === null) continue;
-        let mapped = mapMovesBack(res.moves, view);
-        if (useInverse) mapped = invertMoves(mapped);
-        if (mapped.length < best.length && cube.clone().apply(mapped).isSolved()) {
-          best = mapped;
-          improved = true;
-        }
+  // One pass over the views is enough: a second pass (re-trying every view at the tightened
+  // bound after an improvement) never changed any length on the practice set or on a
+  // 20-cube random sample when measured, because the bound-ordered extra below and the
+  // driver's deep rotated phase cover the same ground more cheaply. Dropping it keeps
+  // every length and buys runtime margin against the 60s wall. Each view runs at 1.75M
+  // nodes: measured over the practice set plus four simulated 10-cube sets (50 cubes),
+  // 1.75M kept every solveBest and final length of the earlier 2M budget (1.5M regressed
+  // practice i005 from 17 to 18, so the threshold sits between 1.5M and 1.75M) while
+  // spending less solveBest time. Views are tried in reverse order (last rotation and
+  // inverse first): every view search exhausts its node budget, so trial order decides
+  // which bound each view faces, and measured over the same 50 cubes the reverse order
+  // kept every solveBest and final length of the forward order and shortened one
+  // simulated cube by a move (19 to 18) at identical node budgets.
+  for (let vi = VIEWS.length - 1; vi >= 0; vi--) {
+    const view = VIEWS[vi];
+    for (const useInverse of [true, false]) {
+      if (best.length <= 1) break;
+      const base = useInverse ? inverseCube(cube) : cube;
+      const target = rotateCube(base, view);
+      if (target === null) continue;
+      const res = solve(target, { maxLength: best.length - 1, nodes: 1750000 });
+      if (res.moves === null) continue;
+      let mapped = mapMovesBack(res.moves, view);
+      if (useInverse) mapped = invertMoves(mapped);
+      if (mapped.length < best.length && cube.clone().apply(mapped).isSolved()) {
+        best = mapped;
       }
     }
-    if (!improved) break;
   }
-  return best;
+  // Ordered extra: two short bound-ordered solves (cube and inverse, identity view only) at
+  // a small node budget. Bound ordering spends its budget on promising branches and finds
+  // shorter solutions the unordered views miss, but costs several times more per node, so it
+  // runs only while the incumbent is still long (>= 19) and only ever replaces it with a
+  // verified strictly shorter solution. The gate sits at 19 rather than 18 because measured
+  // identity ordered solves at exactly 18 moves found nothing (0/8 at 2M nodes in an earlier
+  // probe, twice this budget), and a full-pipeline comparison over the practice set plus four
+  // simulated 10-cube sets (50 cubes) showed the 19 gate keeping every solveBest and final
+  // length of the 18 gate while spending less solveBest time; the driver's deep phase still
+  // covers 18-move incumbents at larger rotated budgets.
+  if (best.length >= 19) {
+    for (const useInverse of [false, true]) {
+      if (best.length <= 1) break;
+      const target = useInverse ? inverseCube(cube) : cube;
+      const res = solve(target, { maxLength: best.length - 1, nodes: 1000000, ordered: true });
+      if (res.moves === null) continue;
+      const mapped = useInverse ? invertMoves(res.moves) : res.moves;
+      if (mapped.length < best.length && cube.clone().apply(mapped).isSolved()) {
+        best = mapped;
+      }
+    }
+  }
+  // Rotated and deeper identity ordered solves used to run here (rotated views at 500k
+  // nodes for incumbents >= 19, then identity at 2M). Measured probes showed the shallow
+  // 500k rotated budget sits below the threshold where long incumbents improve (practice
+  // i003 needs 1.5M nodes from one rotated view to drop from 18 to 16; i004 needs 3M to
+  // drop from 20 to 15), so that work moved to the driver's deep phase in main.ts, which
+  // spends deepenRotated on the longest solutions of the set at 1.6M-3M nodes per view.
+  // Dropping the in-solveBest rotated and final-identity passes funds the deeper driver
+  // passes: on the practice set and a 20-cube random sample every length the dropped
+  // passes found was recovered by the deep phase, with no regressions.
+  return shortenWindows(cube, best);
+}
+
+// Deep rotated ordered pass for a single cube: measured probes showed a shallow rotated
+// budget (500k nodes per view) sits below the threshold where long incumbents improve
+// (practice i003 needs 1.5M nodes from one rotated view to drop from 18 to 16; i004 needs
+// 3M to drop from 20 to 15; i007 needs 2M to drop from 20 to 19). Running every view at
+// 3M for every long cube would not fit the 60s wall, so this deeper pass is exported for
+// the driver in main.ts to spend on the longest solutions of the set (3M nodes per view
+// for the longest, 2M for the second, 1.6M for the next few still at 18+ moves). It tries
+// the three non-identity rotation views (cube and inverse) at the given ordered node
+// budget each with the bound tightened to the incumbent, keeping only verified strictly
+// shorter solutions, then shortens windows again if the word changed (an unchanged input
+// is already window-shortened by solveBest, so re-running the window pass would repeat
+// the same deterministic searches for the same result). After a gain of at least two moves
+// from one view it stops trying further views (measured later views at the tightened bound
+// found nothing after such a large gain, while a one-move gain can be followed by a second
+// one-move gain from a later view, so small gains keep searching). Fixed node budgets only,
+// so it is deterministic and can only shorten its input.
+export function deepenRotated(cube, best, nodes = 3000000) {
+  initTables();
+  if (best === null || best.length <= 1) return best;
+  let improved = false;
+  // Early exit after a large first improvement: each ordered solve already searches for the
+  // shortest solution it can find within its node budget (improving mode), so a winning view
+  // that gains at least two moves typically delivers its full gain in one solve (measured:
+  // practice i004 gains five moves from its first view and i003 gains two from its third,
+  // and every later view at the tightened bound found nothing while still exhausting its
+  // full budget). Stopping after such a large gain therefore keeps the same lengths on the
+  // measured sets and saves the remaining views' budgets, which is pure runtime margin
+  // against the 60s wall. A one-move gain does not stop the pass: a random-sample cube was
+  // measured gaining one move from an early view and a second move from a later view, so
+  // small gains keep trying the remaining views at the tightened bound exactly as before.
+  // Cubes with no improving view are unaffected (all views are still tried), so the
+  // worst-case cost is unchanged.
+  outer:
+  for (let vi = 1; vi < VIEWS.length; vi++) {
+    for (const useInverse of [false, true]) {
+      if (best.length <= 1) break outer;
+      const base = useInverse ? inverseCube(cube) : cube;
+      const target = rotateCube(base, VIEWS[vi]);
+      if (target === null) continue;
+      // Per-target ordering key: sort phase-1 children by the twist bound alone when the
+      // target's twist bound exceeds its flip bound, else by the max of the two (the
+      // shipped key). A per-solve win map over the practice set and two simulated
+      // 10-cube sets (independent ordered solves at each cube's shipped deep budget)
+      // showed twist-key-only wins only on targets with twist bound above flip bound
+      // and max-key-only wins only on targets without, with every shared win identical
+      // under both keys; choosing by the start bounds therefore keeps the shipped wins
+      // and adds the twist-key ones at the same node budget. The choice depends only
+      // on the target's coordinates, so the pass stays deterministic.
+      const tSlice = sliceParts(target.ep).comb;
+      const tLbT = pruneTwist[tSlice * 2187 + twistOf(target.co)];
+      const tLbF = pruneFlip[tSlice * 2048 + flipOf(target.eo)];
+      const res = solve(target, { maxLength: best.length - 1, nodes, ordered: true, orderKey: tLbT > tLbF ? 'twist' : 'max' });
+      if (res.moves === null) continue;
+      let mapped = mapMovesBack(res.moves, VIEWS[vi]);
+      if (useInverse) mapped = invertMoves(mapped);
+      if (mapped.length < best.length && cube.clone().apply(mapped).isSolved()) {
+        const gain = best.length - mapped.length;
+        best = mapped;
+        improved = true;
+        if (gain >= 2) break outer;
+      }
+    }
+  }
+  return improved ? shortenWindows(cube, best) : best;
 }
